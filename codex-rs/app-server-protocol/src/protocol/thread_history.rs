@@ -1584,23 +1584,40 @@ impl ThreadHistoryBuilder {
         self.finish_current_turn();
 
         let n = usize::try_from(payload.num_turns).unwrap_or(usize::MAX);
-        let removed_turn_ids = if n >= self.turns.len() {
-            self.turns.iter().map(|turn| turn.id.clone()).collect()
-        } else if n == 0 {
-            Vec::new()
-        } else {
-            self.turns[self.turns.len() - n..]
-                .iter()
-                .map(|turn| turn.id.clone())
-                .collect()
-        };
-        self.record_removed_turn_ids(removed_turn_ids);
-
-        if n >= self.turns.len() {
-            self.turns.clear();
-        } else {
-            self.turns.truncate(self.turns.len().saturating_sub(n));
+        if n == 0 {
+            return;
         }
+
+        // A rollback marker counts user turns, like `ContextHistory::drop_last_n_user_turns`
+        // and `RollbackPlan`. Turns without a user message, such as compaction-only turns,
+        // must not spend part of the budget, and turns before the first user message stay.
+        let user_turn_indexes = self
+            .turns
+            .iter()
+            .enumerate()
+            .filter(|(_, turn)| turn.has_user_message())
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        // Without any user turn there is nothing to anchor the count on, so fall back to the
+        // positional reading that `truncate_rollout_*` expects when it replays markers over a
+        // rollout of boundary-only turns.
+        let cut_index = match user_turn_indexes.first() {
+            None => self.turns.len().saturating_sub(n),
+            Some(&first_user_turn) => {
+                if n >= user_turn_indexes.len() {
+                    first_user_turn
+                } else {
+                    user_turn_indexes[user_turn_indexes.len() - n]
+                }
+            }
+        };
+
+        let removed_turn_ids = self.turns[cut_index..]
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect();
+        self.record_removed_turn_ids(removed_turn_ids);
+        self.turns.truncate(cut_index);
 
         let item_count: usize = self.turns.iter().map(|t| t.items.len()).sum();
         self.next_item_index = i64::try_from(item_count.saturating_add(1)).unwrap_or(i64::MAX);
@@ -1983,6 +2000,13 @@ struct PendingTurn {
 }
 
 impl PendingTurn {
+    /// True when the turn carries a user message, which is the unit a rollback marker counts.
+    fn has_user_message(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, ThreadItemPayload::UserMessage { .. }))
+    }
+
     fn record_item_times(&mut self, item_id: &str, times: ItemTimes) {
         if times.started_at_ms.is_some() || times.completed_at_ms.is_some() {
             let recorded = self.item_times.entry(item_id.to_owned()).or_default();
