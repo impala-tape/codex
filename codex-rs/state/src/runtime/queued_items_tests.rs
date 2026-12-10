@@ -276,3 +276,65 @@ async fn concurrent_inserts_enforce_the_queue_limit() {
             .len()
     );
 }
+
+#[tokio::test]
+async fn delete_if_payload_keeps_an_edit_from_another_runtime() {
+    let (runtime, thread_id) = runtime_with_thread().await;
+    let other = StateRuntime::init(runtime.sqlite().clone(), "test-provider".to_string())
+        .await
+        .expect("second state runtime");
+    let queue = runtime.thread_queue();
+    let dispatcher = other.thread_queue();
+    let queued = queue
+        .enqueue(thread_id, r#"{"text":"original"}"#)
+        .await
+        .unwrap();
+
+    // A dispatch reads the item first and only removes it after submitting the turn.
+    let read = dispatcher
+        .list_page(thread_id, /*offset*/ 0, /*limit*/ 1)
+        .await
+        .unwrap()
+        .pop()
+        .expect("queued item");
+    assert_eq!(queued.id, read.id);
+    assert_eq!(r#"{"text":"original"}"#, read.payload);
+
+    // The user edits the same item through the other runtime before that delete runs.
+    dispatcher
+        .update(thread_id, &read.id, r#"{"text":"edited"}"#)
+        .await
+        .unwrap();
+
+    assert!(
+        !queue
+            .delete_if_payload(thread_id, &read.id, &read.payload)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        vec![r#"{"text":"edited"}"#.to_string()],
+        queue
+            .list_page(thread_id, /*offset*/ 0, /*limit*/ MAX_QUEUE_ITEMS)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| item.payload)
+            .collect::<Vec<_>>()
+    );
+
+    // Without a concurrent edit, the same call removes exactly the item it read.
+    assert!(
+        queue
+            .delete_if_payload(thread_id, &read.id, r#"{"text":"edited"}"#)
+            .await
+            .unwrap()
+    );
+    assert!(
+        queue
+            .list_page(thread_id, /*offset*/ 0, /*limit*/ MAX_QUEUE_ITEMS)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

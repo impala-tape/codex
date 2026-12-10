@@ -473,11 +473,11 @@ impl QueuedItemService {
     ) -> Result<StartIfIdleSubmission, QueueServiceError> {
         let thread_id = thread.startup_metadata().thread_id;
         let _dispatch_guard = self.dispatch_guard(thread_id).await;
-        let item = self
-            .list(thread_id)
+        let (item, payload) = self
+            .list_with_payloads(thread_id)
             .await?
             .into_iter()
-            .find(|item| queued_item_id.as_ref().is_none_or(|id| item.id == *id))
+            .find(|(item, _)| queued_item_id.as_ref().is_none_or(|id| item.id == *id))
             .ok_or_else(|| ThreadStoreError::InvalidRequest {
                 message: queued_item_id.as_ref().map_or_else(
                     || "queue is empty".to_string(),
@@ -501,7 +501,8 @@ impl QueuedItemService {
             )
             .await?;
         if matches!(submission, StartIfIdleSubmission::Started { .. }) {
-            self.delete_locked(thread_id, queued_item_id).await?;
+            self.delete_dispatched(thread_id, queued_item_id, payload)
+                .await?;
         }
         Ok(submission)
     }
@@ -525,6 +526,7 @@ impl QueuedItemService {
                 return Ok(());
             };
             let queued_item_id = record.id.clone();
+            let payload = record.payload.clone();
 
             let item = match QueuedItem::try_from(record) {
                 Ok(item) => item,
@@ -553,7 +555,8 @@ impl QueuedItemService {
                 .await
             {
                 Ok(StartIfIdleSubmission::Started { .. }) => {
-                    self.delete_locked(thread_id, queued_item_id).await?;
+                    self.delete_dispatched(thread_id, queued_item_id, payload)
+                        .await?;
                     return Ok(());
                 }
                 Ok(StartIfIdleSubmission::NotSubmitted { reason }) => {
@@ -596,6 +599,52 @@ impl QueuedItemService {
             id: Uuid::now_v7().to_string(),
             msg: EventMsg::ThreadQueueChanged(ThreadQueueChangedEvent { thread_id }),
         });
+    }
+
+    /// List queued items together with the exact payloads stored for them.
+    ///
+    /// Dispatch needs the stored payload to recognize an item that another process
+    /// replaced after it was read.
+    async fn list_with_payloads(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<(QueuedItem, String)>, QueueServiceError> {
+        self.queue
+            .list_page(thread_id, /*offset*/ 0, MAX_QUEUE_ITEMS)
+            .await?
+            .into_iter()
+            .map(|record| {
+                let payload = record.payload.clone();
+                QueuedItem::try_from(record).map(|item| (item, payload))
+            })
+            .collect()
+    }
+
+    /// Remove an item handed to a turn, keeping a concurrent edit queued.
+    ///
+    /// A missing match means another process edited the item after this one read it.
+    /// Silently removing the edited row would discard a confirmed edit, so the item
+    /// stays queued and the external watcher dispatches it once the thread is idle.
+    async fn delete_dispatched(
+        &self,
+        thread_id: ThreadId,
+        queued_item_id: String,
+        payload: String,
+    ) -> Result<(), QueueServiceError> {
+        if self
+            .queue
+            .delete_if_payload(thread_id, queued_item_id.clone(), payload)
+            .await?
+        {
+            self.emit_changed(thread_id);
+            return Ok(());
+        }
+        tracing::warn!(
+            %thread_id,
+            %queued_item_id,
+            "queued submission was edited while dispatching; keeping the newer text queued"
+        );
+        Ok(())
     }
 }
 
