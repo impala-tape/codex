@@ -3383,3 +3383,117 @@ fn changed_rollout_items_drop_prior_changes_for_removed_turns() {
         }
     );
 }
+
+fn compaction_turn(turn_id: &str) -> Vec<RolloutItem> {
+    vec![
+        RolloutItem::EventMsg(turn_started(turn_id)),
+        RolloutItem::Compacted(Box::new(CompactedItem {
+            message: String::new(),
+            replacement_history: None,
+            retained_context: None,
+            guardian_history: None,
+            mcp_resource_origins: None,
+            window_number: None,
+            first_window_id: None,
+            previous_window_id: None,
+            window_id: None,
+            compaction_response_id: None,
+            latest_token_usage_record: None,
+            resume_metadata: None,
+        })),
+        RolloutItem::EventMsg(turn_completed(turn_id)),
+    ]
+}
+
+fn user_turn(turn_id: &str, prompt: &str) -> Vec<RolloutItem> {
+    vec![
+        RolloutItem::EventMsg(turn_started(turn_id)),
+        RolloutItem::EventMsg(user_message(prompt)),
+        RolloutItem::EventMsg(turn_completed(turn_id)),
+    ]
+}
+
+fn user_turn_without_prompt(turn_id: &str) -> Vec<RolloutItem> {
+    vec![
+        RolloutItem::EventMsg(turn_started(turn_id)),
+        RolloutItem::EventMsg(turn_completed(turn_id)),
+    ]
+}
+
+fn rollback(num_turns: u32) -> RolloutItem {
+    RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+        num_turns,
+    }))
+}
+
+fn turn_ids(turns: &[Turn]) -> Vec<&str> {
+    turns.iter().map(|turn| turn.id.as_str()).collect()
+}
+
+// `ThreadRolledBackEvent::num_turns` counts user turns, matching
+// `ContextManager::rollback` and `RollbackPlan`, so turns that carry no user
+// message must not consume part of the budget.
+#[test]
+fn thread_rollback_counts_user_turns_when_compaction_follows_the_prompt() {
+    let mut items = user_turn("turn-prompt", "Rewrite the parser");
+    items.extend(compaction_turn("turn-compact"));
+
+    let rolled_back = {
+        let mut items = items.clone();
+        items.push(rollback(/*num_turns*/ 1));
+        build_turns_from_rollout_items(&items)
+    };
+    assert_eq!(
+        Vec::<&str>::new(),
+        turn_ids(&rolled_back),
+        "the edited prompt survived a rollback of its only user turn"
+    );
+
+    let mut no_compaction = user_turn("turn-prompt", "Rewrite the parser");
+    no_compaction.push(rollback(/*num_turns*/ 1));
+    assert_eq!(
+        turn_ids(&build_turns_from_rollout_items(&no_compaction)),
+        turn_ids(&rolled_back),
+        "a trailing compaction turn changed how many user turns were rolled back"
+    );
+}
+
+#[test]
+fn thread_rollback_counts_user_turns_across_interleaved_steering_turns() {
+    let mut items = user_turn("turn-first", "First");
+    items.extend(user_turn("turn-second", "Second"));
+    items.extend(compaction_turn("turn-compact"));
+
+    let mut single = items.clone();
+    single.push(rollback(/*num_turns*/ 1));
+    assert_eq!(
+        vec!["turn-first"],
+        turn_ids(&build_turns_from_rollout_items(&single)),
+        "rolling back one user turn must not spend the budget on a compaction turn"
+    );
+
+    let mut double = items.clone();
+    double.push(rollback(/*num_turns*/ 2));
+    assert_eq!(
+        Vec::<&str>::new(),
+        turn_ids(&build_turns_from_rollout_items(&double)),
+        "rolling back both user turns must leave nothing behind"
+    );
+}
+
+// A rollout of boundary-only turns has no user turn to anchor the count on, so replaying its
+// markers keeps the positional reading that `truncate_rollout_before_turn_id` relies on when it
+// decides whether a rolled-back turn may still be used as a fork anchor.
+#[test]
+fn thread_rollback_falls_back_to_positional_turns_without_any_user_message() {
+    let mut items = user_turn_without_prompt("turn-1");
+    items.extend(user_turn_without_prompt("turn-2"));
+    items.push(rollback(/*num_turns*/ 1));
+    items.extend(user_turn_without_prompt("turn-3"));
+
+    assert_eq!(
+        vec!["turn-1", "turn-3"],
+        turn_ids(&build_turns_from_rollout_items(&items)),
+        "the rolled back turn must stay rejected as a fork anchor"
+    );
+}
