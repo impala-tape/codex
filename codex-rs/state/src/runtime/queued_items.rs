@@ -163,6 +163,30 @@ impl SqliteQueueStore {
         )
     }
 
+    /// Delete an item only while it still stores `expected_payload_json`.
+    ///
+    /// Dispatch reads a queued item before submitting it, so another runtime that
+    /// shares the same database can replace the payload in between. Comparing the
+    /// payload inside the delete keeps that newer edit queued instead of removing
+    /// it after the older text was already submitted.
+    pub async fn delete_if_payload(
+        &self,
+        thread_id: ThreadId,
+        item_id: &str,
+        expected_payload_json: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query(
+            "DELETE FROM queued_items WHERE thread_id = ? AND id = ? AND payload_json = ?",
+        )
+        .bind(thread_id.to_string())
+        .bind(item_id)
+        .bind(expected_payload_json)
+        .execute_with_busy_retry(self.pool.as_ref())
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
     pub async fn reorder(&self, thread_id: ThreadId, ordered_ids: &[String]) -> anyhow::Result<()> {
         let mut transaction = self.pool.begin_immediate().await?;
         let rows: Vec<(String, i64)> = sqlx::query_as(

@@ -44,6 +44,23 @@ pub trait QueueStore: Send + Sync {
 
     fn delete(&self, thread_id: ThreadId, item_id: String) -> ThreadStoreFuture<'_, bool>;
 
+    /// Delete an item only while it still stores `payload`.
+    ///
+    /// Dispatch reads a queued item before submitting it, and another process can
+    /// edit that item in the meantime. Deleting by payload leaves the newer edit
+    /// queued instead of discarding it after the older text was already submitted.
+    ///
+    /// Implementations without shared storage may fall back to [`Self::delete`].
+    fn delete_if_payload(
+        &self,
+        thread_id: ThreadId,
+        item_id: String,
+        payload: String,
+    ) -> ThreadStoreFuture<'_, bool> {
+        let _ = &payload;
+        self.delete(thread_id, item_id)
+    }
+
     /// Atomically replace queue order with every current item ID exactly once.
     ///
     /// Returns [`ThreadStoreError::InvalidRequest`] when `item_ids` is not a
@@ -136,6 +153,19 @@ impl QueueStore for LocalQueueStore {
 
     fn delete(&self, thread_id: ThreadId, item_id: String) -> ThreadStoreFuture<'_, bool> {
         queue_future(async move { self.queue().delete(thread_id, &item_id).await })
+    }
+
+    fn delete_if_payload(
+        &self,
+        thread_id: ThreadId,
+        item_id: String,
+        payload: String,
+    ) -> ThreadStoreFuture<'_, bool> {
+        queue_future(async move {
+            self.queue()
+                .delete_if_payload(thread_id, &item_id, &payload)
+                .await
+        })
     }
 
     fn reorder(&self, thread_id: ThreadId, item_ids: Vec<String>) -> ThreadStoreFuture<'_, ()> {
